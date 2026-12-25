@@ -528,11 +528,26 @@ async function gemini(sistem,mesajlar,json){
 
 /* --- gerçek kapaklar: Wikipedia (film), Open Library ve Google Books (kitap) --- */
 const hj=async u=>{const r=await fetch(u,{signal:AbortSignal.timeout(10000)});if(!r.ok)throw new Error('http '+r.status);return r.json()};
-async function wikiAfis(dil,{baslik,arama}){
-  const p=new URLSearchParams({action:'query',prop:'pageimages',piprop:'thumbnail',pithumbsize:'600',pilicense:'any',redirects:'1',format:'json',origin:'*'});
-  if(baslik)p.set('titles',baslik);else{p.set('generator','search');p.set('gsrsearch',arama);p.set('gsrlimit','3')}
-  const d=await hj(`https://${dil}.wikipedia.org/w/api.php?${p}`);
-  for(const x of Object.values(d.query?.pages||{}).sort((a,b)=>(a.index||0)-(b.index||0)))if(x.thumbnail?.source)return x.thumbnail.source;
+/* Vikipedi isteklerini sıraya koy: art arda gelince 429 veriyor */
+let wikiSira=Promise.resolve();
+const wikiJ=u=>{const is=wikiSira.then(async()=>{
+    try{return await hj(u)}catch(e){if(!/429/.test(e.message))throw e;await new Promise(ok=>setTimeout(ok,6000));return hj(u)}});
+  wikiSira=is.catch(()=>{}).then(()=>new Promise(ok=>setTimeout(ok,500)));return is};
+const sade=t=>low(t).replace(/\s*\([^)]*\)\s*$/,'').replace(/^the /,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+/* sayfa gerçekten bu film mi: kişi, albüm, mekân sayfalarının resmi kapak olmasın */
+function filmMi(x,f,adlar){
+  const ac=low(x.description||''),par=low((x.title.match(/\(([^)]*)\)\s*$/)||[])[1]||'');
+  if(/yönetmen[ıi]?(?![\p{L}])|yapımcı|oyuncu|aktör|aktris|senarist|albüm|müzi|filmografi|serisi|\b(actor|actress|director|producer|filmmaker|soundtrack|album|series|franchise)\b/u.test(ac.replace(/yönetmenliğini.*|directed by.*/,''))||/soundtrack|albüm|seri/.test(par))return false;
+  if(!/film/.test(ac)&&!/film/.test(par))return false;
+  const yil=+f.year,yy=(ac+' '+par).match(/\b(18|19|20)\d\d\b/g)||[];
+  if(yil&&yy.length&&!yy.some(y=>Math.abs(y-yil)<=1))return false;
+  return !adlar||adlar.some(a=>a&&sade(a)===sade(x.title));
+}
+async function wikiAfis(dil,{basliklar,arama,f,adlar}){
+  const p=new URLSearchParams({action:'query',prop:'pageimages|description',piprop:'thumbnail',pithumbsize:'600',pilicense:'any',redirects:'1',format:'json',origin:'*'});
+  if(basliklar)p.set('titles',basliklar.map(b=>b.replace(/[|#<>[\]{}]/g,' ')).join('|'));else{p.set('generator','search');p.set('gsrsearch',arama);p.set('gsrlimit','6')}
+  const d=await wikiJ(`https://${dil}.wikipedia.org/w/api.php?${p}`);
+  for(const x of Object.values(d.query?.pages||{}).sort((a,b)=>(a.index||0)-(b.index||0)))if(x.thumbnail?.source&&(!f||filmMi(x,f,adlar)))return x.thumbnail.source;
   return null;
 }
 async function olKapak(baslik,yazar){
@@ -552,16 +567,18 @@ async function kimlik(f){
 }
 async function kapakBul(f){
   let hata=false,k0=null;const kim=async()=>{if(!k0){k0=await kimlik(f);if(k0.hata)hata=true}return k0};
+  const bas=(t,e)=>[...(f.year?[`${t} (${f.year} ${e})`]:[]),`${t} (film)`,t];
   const yollar=f.kind==='kitap'?[
     ()=>olKapak(f.title,f.director),
     ()=>gbKapak(f.title,f.director),
     async()=>{const k=await kim(),o=k.original||f.orig;return o&&low(o)!==low(f.title)?olKapak(o,k.author||f.director):null},
-    async()=>{const k=await kim();return k.enwiki?wikiAfis('en',{baslik:k.enwiki}):null}
+    async()=>{const k=await kim();return k.enwiki?wikiAfis('en',{basliklar:[k.enwiki]}):null}
   ]:[
-    async()=>{const k=await kim();return k.enwiki?wikiAfis('en',{baslik:k.enwiki}):null},
-    async()=>wikiAfis('en',{arama:`${f.orig||(await kim()).original||f.title} ${f.year||''} film`}),
-    async()=>{const k=await kim();return k.trwiki?wikiAfis('tr',{baslik:k.trwiki}):null},
-    ()=>wikiAfis('tr',{arama:`${f.title} ${f.year||''} film`})
+    async()=>{const k=await kim();return k.enwiki?wikiAfis('en',{basliklar:[k.enwiki],f}):null},
+    ()=>wikiAfis('tr',{basliklar:bas(f.title,'filmi'),f}),
+    async()=>{const o=f.orig||(await kim()).original||f.title;return wikiAfis('en',{basliklar:bas(o,'film'),f})},
+    ()=>wikiAfis('tr',{arama:`${f.title} ${f.year||''} film ${f.director||''}`,f,adlar:[f.title,f.orig]}),
+    async()=>{const o=f.orig||(await kim()).original||f.title;return wikiAfis('en',{arama:`${o} ${f.year||''} film`,f,adlar:[o,f.title]})}
   ];
   for(const y of yollar){try{const u=await y();if(okCover(u))return u}catch(e){hata=true}}
   if(hata)throw new Error('kaynaklara ulaşılamadı');
@@ -569,8 +586,9 @@ async function kapakBul(f){
 }
 let covering=false;
 async function fillCovers(){
-  kapaklariIsit();
   if(covering||!navigator.onLine)return;covering=true;
+  /* bir kez: eski aramanın bulduğu, doğrulanmamış film kapaklarını yeniden ara (elle seçilenler kalır) */
+  if(!LS('rafim.kapak2')){items.forEach(f=>{if(f.kind==='film'&&!f.coverPicked){delete f.cover;delete f.noCover}});LS('rafim.kapak2',1);keep();render()}
   const denendi=new Set(),ad=x=>x.id+'|'+x.title;
   const isci=async()=>{
     while(navigator.onLine){
@@ -583,6 +601,7 @@ async function fillCovers(){
     }
   };
   try{await Promise.all([isci(),isci()])}finally{covering=false}
+  kapaklariIsit();
 }
 
 /* --- raf --- */
